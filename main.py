@@ -286,7 +286,7 @@ RR_RELAX_FACTOR = 0.7
 
 PRO_FAST_MODE = True
 PRO_FAST_CORE_PATTERNS = {
-    'AI_Alpha', 'FVG_Pullback', 'OrderBlock', 'CompressionBreakout',
+    'AI_Alpha', 'FVG_Pullback', 'OrderBlock', 'CompressionBreakout', 'TightBox_BreakRetest',
     'LiquiditySweep', 'Engulfing', 'MornStar', 'Star',
     'Tweezer', 'Mau-M', 'BreakRetest', '3Inside', 'Marubozu', 'BeltHold', 'Strat_22_BullCont', 'Strat_22_BearCont',
     # Thêm các pattern mới
@@ -432,6 +432,7 @@ PA_WEIGHT = {
     'FVG_Pullback': 1.2,
     'OrderBlock': 1.2,
     'CompressionBreakout': 1.0,
+    'TightBox_BreakRetest': 1.25,
     'AI_Alpha': 1.0,
     'BreakRetest': 1.5,
     
@@ -559,6 +560,8 @@ def _get_pa_weight_adaptive(pa_names, action, context):
             standalone += adaptive
     
     total = sum(w for w, _ in group_weights.values()) + standalone
+    if len(pa_names) >= 2 and any(n in ('LiquiditySweep', '369-Pinbar') for n in pa_names):
+        total += 0.35
     return min(total, 3.0)
 
 
@@ -675,7 +678,7 @@ STRONG_REVERSAL_PATTERNS = {
     'BeltHold', 'BreakRetest',
     # v8.11: thêm pattern mới để bypass F2 volume
     'FVG_Pullback', 'OrderBlock', 'LiquiditySweep', 'Fakey',
-    '3BarExhaustion', 'Momentum', 'CompressionBreakout', 'AI_Alpha',
+    '3BarExhaustion', 'Momentum', 'CompressionBreakout', 'TightBox_BreakRetest', 'AI_Alpha',
     'Pinbar', 'Tweezer',
 }
 # Trong logic NEAR-EDGE-CT (file chứa filter countertrend)
@@ -693,6 +696,7 @@ CT_REVERSAL_PATTERNS = {
 }
 ENABLE_TIGHT_BOX_BREAKOUT_TRACKER = True  # Enabled for testing
 from strategies.tight_box_tracker import TightBoxBreakoutTracker
+from strategies.TightBox_BreakRetest import detect_tightbox_break_retest
 _tight_box_tracker = TightBoxBreakoutTracker()
 ENABLE_SETUP_4_QUALITY_GATE = True
 # Chỉ 6 patterns TOP thực sự tốt
@@ -730,7 +734,7 @@ SHADOW_ENABLED_PATTERNS = {
     "3R", "Tasuki", "BreakRetest", "Railway", "Engulfing", "Tweezer", "Star", "MornStar", "3Inside", "BeltHold",
     # v8.7.R11: 6 advanced patterns — THÊM VÀO ĐÂY
     "LiquiditySweep", "Fakey", "3BarExhaustion",
-    "ThreeLineStrike", "ThreeMethods", "InsideCluster", "FVG_Pullback", "OrderBlock", "CompressionBreakout",
+    "ThreeLineStrike", "ThreeMethods", "InsideCluster", "FVG_Pullback", "OrderBlock", "CompressionBreakout", "TightBox_BreakRetest",
 }
 
 # ============ CẤU HÌNH v8.1 — NEW FILTERS + KB VETO ============
@@ -819,7 +823,7 @@ CONTINUATION_PATTERNS = {
 TRUE_REVERSAL_PATTERNS = {
     'Engulfing', 'MornStar', 'Star', 'Mau-M',
     '3Inside', 'Tweezer', 'BeltHold', 'BreakRetest', 'Pinbar', 'Railway',
-    'LiquiditySweep', 'Fakey', '3BarExhaustion', 'AI_Alpha', 'FVG_Pullback', 'OrderBlock' # Thêm 3 mẫu đảo chiều mới
+    'LiquiditySweep', 'Fakey', '3BarExhaustion', 'AI_Alpha', 'FVG_Pullback', 'OrderBlock', 'TightBox_BreakRetest' # Thêm 3 mẫu đảo chiều mới
     
 } | STRAT_REVERSAL_PATTERNS
 
@@ -3414,10 +3418,60 @@ def scan_all_pa_patterns(df, tweezer_tol=0.00005, strat_target_pips=1.2):
     if strat_match:
         results[strat_match['name']] = strat_match['direction']
 
+    try:
+        if df is not None and len(df) >= 50:
+            _atr_tb = calculate_atr_simple(df, 14) / PIP_SIZE
+            _e20_tb = float(df['close'].ewm(span=20, adjust=False).mean().iloc[-1])
+            _e50_tb = float(df['close'].ewm(span=50, adjust=False).mean().iloc[-1])
+            _prev_t8 = globals().get('_prev_candle_tick_8s') or {}
+            _raw_push_tb = 0.0
+            if isinstance(_prev_t8, dict) and _prev_t8.get('available'):
+                _p_val = float(_prev_t8.get('aligned_push_pips', 0.0) or 0.0)
+                _last_up = float(df['close'].iloc[-1]) >= float(df['open'].iloc[-1])
+                _raw_push_tb = _p_val if _last_up else -_p_val
+            _t8_dict_tb = {
+                'push': _raw_push_tb,
+                'vel': float(_prev_t8.get('velocity_ratio', 1.0) or 1.0),
+                'rej': float(_prev_t8.get('close_rejection_pips', 0.0) or 0.0),
+                'surge': bool(_prev_t8.get('is_surging', False)),
+            }
+            _c_list = df.iloc[-12:].to_dict('records')
+            for _offset, _bdir, _bsince in ((0, None, 0), (1, 'CALL', 1), (1, 'PUT', 1), (2, 'CALL', 2), (2, 'PUT', 2)):
+                _end_idx = len(_c_list) - 1 - _offset
+                if _end_idx < 5:
+                    continue
+                _box_win = _c_list[_end_idx - 5 : _end_idx]
+                _bh = max(float(x['high']) for x in _box_win)
+                _bl = min(float(x['low']) for x in _box_win)
+                _bp = (_bh - _bl) / PIP_SIZE
+                if 1.0 <= _bp <= max(2.2, _atr_tb * 1.45):
+                    _bstate = {
+                        'active': True,
+                        'box_high': _bh,
+                        'box_low': _bl,
+                        'box_pips': _bp,
+                        'breakout_dir': _bdir,
+                        'bars_since_break': _bsince,
+                    }
+                    _tb_sig = detect_tightbox_break_retest(
+                        candles_m1=_c_list,
+                        atr_pips=_atr_tb,
+                        box_state=_bstate,
+                        tick_8s=_t8_dict_tb,
+                        ema20=_e20_tb,
+                        ema50=_e50_tb,
+                        pip_size=PIP_SIZE,
+                    )
+                    if _tb_sig.matched and _tb_sig.direction in ('CALL', 'PUT'):
+                        results['TightBox_BreakRetest'] = _tb_sig.direction.lower()
+                        logging.info(f"📦 [TightBox_BreakRetest] {_tb_sig.mode} -> {_tb_sig.direction} ({_tb_sig.reason})")
+                        break
+    except Exception as _tb_pat_err:
+        logging.debug(f"[TightBox_BreakRetest] scan error: {_tb_pat_err}")
+
     if globals().get("PRO_FAST_MODE", False):
         results = {k: v for k, v in results.items() if k in PRO_FAST_CORE_PATTERNS}
     return results
-
 
 
 def _format_pa_pattern_summary(pa_patterns):
@@ -5965,8 +6019,14 @@ def main():
                         )
                         m1_at = True
                     else:
+                        _z_reason_up = str(zone.get('reason') or '').upper()
+                        _opposing_retest_active = (
+                            (consensus_action == 'call' and 'RETEST_DOWN_OK' in _z_reason_up)
+                            or (consensus_action == 'put' and 'RETEST_UP_OK' in _z_reason_up)
+                        )
                         can_defer_minor_zone_bias = (
                             ENABLE_MINOR_ZONE_TREND_OVERRIDE
+                            and not _opposing_retest_active
                             and has_minor_zone_trend_alignment(
                                 bias_zone_label,
                                 consensus_action,
@@ -7161,6 +7221,19 @@ def main():
                     log_msg("      ⛔ [TICK-DEAD] Final 8s stalled with low momentum (vel < 0.45x, push ~ 0p) → skip", "warning")
                     wait_until_next_minute(dashboard)
                     continue
+                if (
+                    pa_effective_count <= 1
+                    and not has_br
+                    and float(tick_info.get("aligned_push_pips", 0.0)) <= 0.0
+                    and float(tick_info.get("close_rejection_pips", 0.0)) >= 0.15
+                ):
+                    log_msg(
+                        f"      ⛔ [TICK-STALL-REJ] Single-PA stalled in final 8s "
+                        f"(push={tick_info['aligned_push_pips']:+.2f}p, rej={tick_info['close_rejection_pips']:.2f}p) → skip",
+                        "warning",
+                    )
+                    wait_until_next_minute(dashboard)
+                    continue
                 if tick_info.get("is_surging") and setup_stars >= 2:
                     _bypass_f2_volume_by_tick_surge = True
                     log_msg(
@@ -7204,12 +7277,18 @@ def main():
                     _v120_surge = False
                     if isinstance(tick_info, dict) and tick_info.get('available'):
                         _v120_surge = bool(tick_info.get('is_surging', False))
-                    if _v120_body_r < 0.50 and not _v120_surge:
+                    _is_wick_reversal_ok = (
+                        any(n in (_THIN_BODY_REVERSAL_PATTERNS | {'369-Pinbar', '369-Fakey'}) for n in agreeing_names)
+                        and (zone_stars >= 1 or setup_stars >= 3)
+                    )
+                    if _v120_body_r < 0.50 and not _v120_surge and not _is_wick_reversal_ok:
                         _v120_reason = f"bodyR={_v120_body_r:.2f} < 0.50 + no tick surge"
                         _emit_gate_event(scan_context, "BODY_QUALITY", "block", _v120_reason)
                         log_msg(f"      ⛔ [v12.0-FIX2] {_v120_reason} → skip", "warning")
                         wait_until_next_minute(dashboard)
                         continue
+                    elif _v120_body_r < 0.50 and _is_wick_reversal_ok:
+                        log_msg(f"      ✅ [WICK-REV-PASS] Cho phép nến rút râu (bodyR={_v120_body_r:.2f}) với {agreeing_names} tại zone", "trade")
                     _v120_body_filter_applied = True
                 except Exception as _v120_err:
                     log_msg(f"      ⚠ [v12.0-FIX2] error: {_v120_err}", "warning")
@@ -7237,7 +7316,7 @@ def main():
             except Exception as _tb_err:
                 log_msg(f"      ⚠ [v8.0-FIX3] TIGHT-BOX error: {_tb_err}", "warning")
 
-
+            if candle_score_res is not None:
                 if (
                     candle_score_res["score"] >= CONTINUOUS_SCORE_BOOST_THRESHOLD
                     and setup_stars in (2, 3)
