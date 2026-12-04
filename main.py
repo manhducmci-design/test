@@ -1,4 +1,4 @@
-# main.py — VERSION 9.0.R1 (iqair) — full features merge
+# main.py — VERSION 9.0.R2 (iqair) — full features merge
 # ==============================================================================
 # v8.5 = v8.6 + toàn bộ v8.7 features đã fix trong quá trình review:
 #   [PERF v8.6]
@@ -380,6 +380,9 @@ MOMENTUM_PA_MIN_BODY_RATIO = 0.60
 MIN_STARS_FOR_OPPOSITE_M5         = 3
 MIN_STARS_FOR_VOLUME_BYPASS       = 2
 ENABLE_F2_STRICT = True
+
+# v8.13: TICK-SURGE bypass flag — reset mỗi scan cycle, set khi surge, đọc ở F2
+_TICK_SURGE_BYPASS_FLAG = {'active': False}
 F2_STRICT_MIN_SETUP_STARS = 4
 MIN_STARS_FOR_WEAK_PA             = 2
 MIN_STARS_FOR_M5_M15_CONFLICT     = 2
@@ -415,6 +418,7 @@ PA_WEIGHT = {
     'Fakey': 0.9,
     'LiquiditySweep': 1.1,
     '3BarExhaustion': 1.0,
+    'Piercing': 1.0,   # reversal tăng, ~50-70% engulf → ngang Tweezer+
     
     # ═══ Reversal yếu ═══
     'Railway': 0.6,        # -0.2 (continuation, dễ trigger giả)
@@ -673,6 +677,19 @@ STRONG_REVERSAL_PATTERNS = {
     'FVG_Pullback', 'OrderBlock', 'LiquiditySweep', 'Fakey',
     '3BarExhaustion', 'Momentum', 'CompressionBreakout', 'AI_Alpha',
     'Pinbar', 'Tweezer',
+}
+# Trong logic NEAR-EDGE-CT (file chứa filter countertrend)
+CT_REVERSAL_PATTERNS = {
+    # Đã có (reversal mạnh)
+    'MornStar', 'EveStar', 'Star', 'Engulfing', 'Mau-M', '3Inside',
+    'LiquiditySweep', '369-Pinbar', '369-Fakey',
+    'FVG_Pullback', 'OrderBlock', 'BreakRetest',
+    # BỔ SUNG: reversal vừa có ngữ cảnh
+    'Tweezer',              # double bottom/top — đặc biệt tại zone
+    'Piercing',             # nến tăng xuyên ≥50% nến giảm trước
+    'DarkCloudCover',       # nếu có
+    'BeltHold',             # khi xuất hiện sau xu hướng giảm kéo dài
+    'Fakey',                # false break
 }
 ENABLE_TIGHT_BOX_BREAKOUT_TRACKER = True  # Enabled for testing
 from strategies.tight_box_tracker import TightBoxBreakoutTracker
@@ -2137,39 +2154,39 @@ def _should_skip_live_trade_for_m5_position(position):
 
 def _can_bypass_f2_volume(setup_stars, zone_stars, pattern_names, has_br,
                           session=None):
-    """v8.11: bypass rộng hơn để giảm skip rate do F2 volume.
+    """Apply strict volume bypass qualification before any session relaxation."""
+    if ENABLE_F2_STRICT:
+        return (
+            setup_stars >= F2_STRICT_MIN_SETUP_STARS
+            and zone_stars >= 1
+            and (
+                has_br
+                or _v8_has_true_reversal(pattern_names)
+            )
+        )
 
-    Thay đổi:
-      - 4★ setup luôn bypass (đủ mạnh)
-      - ASIA: 3★ hoặc 3+ PA (giữ v8.8)
-      - Session khác: 3★+ + zone+ + (BR hoặc strong_reversal) — nhưng
-        strong_reversal giờ đã cover SMC patterns (FVG/OB/Sweep/...)
-    """
-    # ASIA: giữ v8.8
     if ENABLE_SESSION_AWARE_VOLUME and session == 'ASIA':
         return (
             setup_stars >= ASIA_VOLUME_BYPASS_MIN_STARS
             or _count_independent_pa(pattern_names) >= ASIA_VOLUME_BYPASS_MIN_PA
         )
 
-    # Session khác
-    if not ENABLE_F2_STRICT:
-        return setup_stars >= MIN_STARS_FOR_VOLUME_BYPASS
-    return (
-        setup_stars >= F2_STRICT_MIN_SETUP_STARS
-        and zone_stars >= 1
-        and (
-            has_br
-            or _v8_has_true_reversal(pattern_names)
-        )
-    )
+    return setup_stars >= MIN_STARS_FOR_VOLUME_BYPASS
 
 def _evaluate_f2_volume(df, session, setup_stars, zone_stars,
-                       pattern_names, has_br, min_ratio_default=1.2):
+                       pattern_names, has_br, min_ratio_default=1.2,
+                       tick_surge_bypass=False):
     """Đánh giá toàn bộ F2 volume gate (v8.8).
 
-    min_ratio_default: ngưỡng volume cho session non-ASIA. Caller truyền
-                       cfg369.MinVolumeRatio để giữ nguyên behavior gốc.
+    A TICK-8S surge may identify an already-qualified bypass, but never
+    bypasses the configured setup, zone, and strong-pattern requirements.
+
+    Args:
+        min_ratio_default: ngưỡng volume cho session non-ASIA. Caller
+                          truyền cfg369.MinVolumeRatio để giữ nguyên
+                          behavior gốc.
+        tick_surge_bypass: True → tag a qualified bypass as tick-confirmed.
+                          It does not relax the F2 qualification.
 
     Fail-open (passed=True) khi:
       - df rỗng/invalid
@@ -2182,9 +2199,17 @@ def _evaluate_f2_volume(df, session, setup_stars, zone_stars,
     if df is None or len(df) < 1:
         return True, "F2 skipped: no candle data (fail-open)"
 
-    # 1) Bypass check (đủ mạnh để bỏ qua volume check)
-    if _can_bypass_f2_volume(setup_stars, zone_stars, pattern_names, has_br,
-                             session=session):
+    # Bypass always obeys the active F2 qualification, including during Asia.
+    bypass_allowed = _can_bypass_f2_volume(
+        setup_stars,
+        zone_stars,
+        pattern_names,
+        has_br,
+        session=session,
+    )
+    if tick_surge_bypass and bypass_allowed:
+        return True, "bypass by TICK-SURGE with strict F2 qualification"
+    if bypass_allowed:
         return True, (
             f"bypass (setup={setup_stars}★, "
             f"zone={zone_stars}★, "
@@ -3058,15 +3083,27 @@ def pattern_morning_evening_star(df):
         c1, c2, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
         c1_o, c1_c = float(c1['open']), float(c1['close'])
         c2_o, c2_c = float(c2['open']), float(c2['close'])
+        c2_high = float(c2['high'])       # ▼ THÊM
+        c2_low  = float(c2['low'])        # ▼ THÊM
         c3_o, c3_c = float(c3['open']), float(c3['close'])
     except (KeyError, TypeError, ValueError): return 0
+
     c1_body = abs(c1_c - c1_o); c2_body = abs(c2_c - c2_o); c3_body = abs(c3_c - c3_o)
     if c1_body <= 0 or c3_body <= 0: return 0
+
     c1_mid = (c1_o + c1_c) / 2
+    c1_body_top = max(c1_o, c1_c)         # ▼ THÊM
+    c1_body_bot = min(c1_o, c1_c)         # ▼ THÊM
+
     if (c1_c < c1_o and c2_body < c1_body * 0.5 and c3_c > c3_o
-            and c3_body > c1_body * 0.6 and c3_c > c1_mid): return 1
+            and c3_body > c1_body * 0.6 and c3_c > c1_mid
+            and c2_high <= c1_body_bot + 0.0001):       # ▼ THÊM gap check
+        return 1
+
     if (c1_c > c1_o and c2_body < c1_body * 0.5 and c3_c < c3_o
-            and c3_body > c1_body * 0.6 and c3_c < c1_mid): return -1
+            and c3_body > c1_body * 0.6 and c3_c < c1_mid
+            and c2_low >= c1_body_top - 0.0001):        # ▼ THÊM gap check
+        return -1
     return 0
 
 def pattern_three_soldiers(df):
@@ -3851,7 +3888,7 @@ def main():
 
     log_msg(f"========== BOT KHOI DONG - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ==========")
     log_msg(f"Gate audit run_id: {run_id}")
-    log_msg("main.py VERSION 9.0.R1 - v8.7 features merged "
+    log_msg("main.py VERSION 9.0.R2 - v8.7 features merged "
             "+ bug A fix + phase lock + TURBO R:R + M1 flip + setup 4 quality")
     log_msg(f"Weekend guard: {'ON' if ENABLE_WEEKEND_GUARD else 'OFF'} | "
             f"Stale guard: {'ON' if ENABLE_STALE_GUARD else 'OFF'}")
@@ -4392,6 +4429,7 @@ def main():
                 "stars": None,
             }
             tick_info = None
+            _bypass_f2_volume_by_tick_surge = False   # v8.13: reset mỗi scan
             _ai_win_prob = None
             _sim_res = {}
             _unified_brain_score = 0.0
@@ -6208,6 +6246,7 @@ def main():
             setup_stars = 0
             setup_reason = ""
 
+
             if has_mau_M:
                 trend_ok = ((consensus_action == 'call' and trend == 1) or
                              (consensus_action == 'put' and trend == -1))
@@ -7121,12 +7160,12 @@ def main():
                     log_msg("      ⛔ [TICK-DEAD] Final 8s stalled with low momentum (vel < 0.45x, push ~ 0p) → skip", "warning")
                     wait_until_next_minute(dashboard)
                     continue
-                if tick_info.get("is_surging") and setup_stars == 2 and (zone_stars >= 1 or m5_same_direction):
-                    setup_stars = 3
-                    setup_reason += " + [TICK-SURGE +1★]"
-                    scan_context["stars"] = setup_stars
+                if tick_info.get("is_surging") and setup_stars >= 2:
+                    _bypass_f2_volume_by_tick_surge = True
                     log_msg(
-                        "      🚀 [TICK-SURGE] Strong final 8s momentum → upgraded setup 2★ → 3★",
+                        f"      🚀 [TICK-SURGE] Strong final 8s momentum "
+                        f"(push={tick_info.get('aligned_push_pips', 0):+.2f}p) "
+                        "→ strict F2 qualification still required",
                         "trade",
                     )
 
@@ -8039,6 +8078,7 @@ def main():
                 agreeing_names,
                 has_br,
                 min_ratio_default=cfg369.MinVolumeRatio,
+                tick_surge_bypass=_bypass_f2_volume_by_tick_surge,
             )
             _emit_gate_event(
                 scan_context,
@@ -8096,35 +8136,28 @@ def main():
                         _extreme_stoch = (_stoch_v >= 98.0 or _stoch_v <= 2.0)
                         reason = f"[v8.5 MOMENTUM] {consensus_action.upper()} block → {momentum_result['reason']}"
                         log_msg(f"      ⛔ {reason}", "warning")
+
+                        # v9.0.R4 FIX: chỉ log thêm error-level cho HARD-BLOCK, KHÔNG soften
                         if momentum_result.get('hard_block') or (_extreme_pos and _extreme_stoch and _has_rejection_sign):
-                            log_msg("      🛑 [HARD-BLOCK] Hội tụ cực trị (pos/stoch) + dấu hiệu từ chối giá — non-overridable", "error")
-                            # v8.17d P0-2: soften khi strong regime + no struct (không skip)
-                            _v817d_soften = False
-                            try:
-                                if "STRONG_TREND" in str(regime):
-                                    _v817d_struct_ok = False
-                                    try:
-                                        _v817d_struct_ok = str(structure_event) not in ("NONE", "None", "", "NoneType")
-                                    except NameError:
-                                        pass
-                                    if not _v817d_struct_ok:
-                                        _v817d_soften = True
-                                        _V817D["counters"]["hardblock_softened"] += 1
-                                        _v817d_log("P0-2", f"HARD-BLOCK SOFTENED: strong+no_struct (regime={regime})", "warn")
-                            except Exception as _v817d_e:
-                                _v817d_log("P0-2", f"soften check failed: {_v817d_e}", "warn")
-                            if not _v817d_soften:
-                                wait_until_next_minute(dashboard, signal_reason=reason)
-                                continue
-                        else:
-                            wait_until_next_minute(dashboard, signal_reason=reason)
-                            continue
+                            log_msg(
+                                "      🛑 [HARD-BLOCK] Hội tụ cực trị (pos/stoch) + dấu hiệu từ chối giá — non-overridable",
+                                "error",
+                            )
+
+                        # Cả block thường VÀ hard_block đều phải SKIP
+                        wait_until_next_minute(dashboard, signal_reason=reason)
+                        continue
+
                     elif momentum_result.get('warning'):
                         log_msg(
                             f"      ⚠️ [v8.5 MOMENTUM] {consensus_action.upper()} borderline → "
                             f"{momentum_result['reason']}",
                             "warning",
                         )
+
+                    # ═══════════════════════════════════════════════════════
+                    # BẮT BUỘC PHẢI GIỮ — audit trail khi momentum pass
+                    # ═══════════════════════════════════════════════════════
                     _emit_gate_event(
                         scan_context,
                         "MOMENTUM",
