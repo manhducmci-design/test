@@ -8170,7 +8170,7 @@ def main():
                 min_ratio_default=cfg369.MinVolumeRatio,
                 tick_surge_bypass=_bypass_f2_volume_by_tick_surge,
             )
-            if not volume_passed and setup_stars >= 3 and _ub_kb_has_data and float(_ub_kb) >= 0.62 and _unified_brain_score >= 0.56:
+            if not volume_passed and setup_stars >= 3 and _ub_kb_has_data and float(_ub_kb) >= 0.615 and _unified_brain_score >= 0.555:
                 volume_passed = True
                 volume_reason = f"KB-backed bypass (KB={_ub_kb:.0%}, 4B={_unified_brain_score:.0%})"
             _emit_gate_event(
