@@ -1925,6 +1925,7 @@ _countdown_active = {'flag': False}
 _countdown_result_callback = None
 _last_processed_candle_from = {'ts': None}
 _asset_cooldown = {}
+_asset_closed_strikes = {}
 _asset_status_cache = {'status': None, 'timestamp': 0}
 ASSET_CACHE_TTL = 30
 _stale_tracker = {'ohlc': None, 'count': 0}
@@ -7477,6 +7478,13 @@ def main():
                 f"[bad={_bad_count}/{len(_brain_opinions)}, setup={setup_stars}★]",
                 "trade",
             )
+            # v10.1 KB-TRAP-SHIELD: Chặn bối cảnh có xác suất thắng lịch sử KB < 43%
+            if _ub_kb_has_data and float(_ub_kb) < 0.43 and not has_br:
+                log_msg(f"      ⛔ [KB-TRAP-SHIELD] Xác suất KB quá thấp ({_ub_kb:.1%} < 43%) → chặn bẫy thua", "warning")
+                _emit_gate_event(scan_context, "KB_TRAP_SHIELD", "block", f"KB={_ub_kb:.1%} < 43%")
+                wait_until_next_minute(dashboard)
+                continue
+
             # v9.2 AI-SIM-GUARD: AI va SIM deu < 50% -> skip (ca 2 model chinh khong tin signal)
             if (_ub_ai_has_data and _ub_sim_has_data
                     and _ub_ai < 0.50 and _ub_sim < 0.50):
@@ -7767,6 +7775,9 @@ def main():
                         )
                         soft_override = True
 
+                    if not soft_override and setup_stars >= 3 and _ub_kb_has_data and float(_ub_kb) >= 0.63 and _unified_brain_score >= 0.57:
+                        soft_override = True
+                        log_msg(f"      🧠 [M15-HIGH-KB-PASS] KB={_ub_kb:.0%} + 4-Brain={_unified_brain_score:.0%} (setup {setup_stars}★) → allow", "trade")
                     if setup_stars < required and not soft_override:
                         log_msg(
                             f"      ⛔ [M15-HIGH] M15={_trend_str(t15, s15)} "
@@ -8080,6 +8091,9 @@ def main():
                 min_ratio_default=cfg369.MinVolumeRatio,
                 tick_surge_bypass=_bypass_f2_volume_by_tick_surge,
             )
+            if not volume_passed and setup_stars >= 3 and _ub_kb_has_data and float(_ub_kb) >= 0.62 and _unified_brain_score >= 0.56:
+                volume_passed = True
+                volume_reason = f"KB-backed bypass (KB={_ub_kb:.0%}, 4B={_unified_brain_score:.0%})"
             _emit_gate_event(
                 scan_context,
                 "F2_VOLUME",
@@ -8134,19 +8148,40 @@ def main():
                         )
                         _extreme_pos = (_pos_v >= 0.98 or _pos_v <= 0.02)
                         _extreme_stoch = (_stoch_v >= 98.0 or _stoch_v <= 2.0)
-                        reason = f"[v8.5 MOMENTUM] {consensus_action.upper()} block → {momentum_result['reason']}"
-                        log_msg(f"      ⛔ {reason}", "warning")
-
-                        # v9.0.R4 FIX: chỉ log thêm error-level cho HARD-BLOCK, KHÔNG soften
-                        if momentum_result.get('hard_block') or (_extreme_pos and _extreme_stoch and _has_rejection_sign):
+                        _cand_consec = abs(int(_mm.get('cand', _mm.get('consec', 3)) or 3))
+                        _is_fresh_breakout_impulse = (
+                            not _has_rejection_sign
+                            and not (_extreme_pos and _extreme_stoch)
+                            and _cand_consec <= 2
+                            and _has_valid_breakout_context(zone, consensus_action)
+                            and (isinstance(tick_info, dict) and tick_info.get('is_surging', False))
+                            and _unified_brain_score >= 0.58
+                        )
+                        if _is_fresh_breakout_impulse:
                             log_msg(
-                                "      🛑 [HARD-BLOCK] Hội tụ cực trị (pos/stoch) + dấu hiệu từ chối giá — non-overridable",
-                                "error",
+                                f"      🚀 [MOMENTUM-BREAKOUT-PASS] Bứt phá đầu sóng (cand={_cand_consec}, surge=True, 4B={_unified_brain_score:.1%}) → vượt {momentum_result['reason']}",
+                                "trade",
                             )
+                            _emit_gate_event(
+                                scan_context,
+                                "MOMENTUM",
+                                "pass",
+                                f"fresh breakout impulse override: {momentum_result.get('reason')}",
+                            )
+                        else:
+                            reason = f"[v8.5 MOMENTUM] {consensus_action.upper()} block → {momentum_result['reason']}"
+                            log_msg(f"      ⛔ {reason}", "warning")
 
-                        # Cả block thường VÀ hard_block đều phải SKIP
-                        wait_until_next_minute(dashboard, signal_reason=reason)
-                        continue
+                            # v9.0.R4 FIX: chỉ log thêm error-level cho HARD-BLOCK, KHÔNG soften
+                            if momentum_result.get('hard_block') or (_extreme_pos and _extreme_stoch and _has_rejection_sign):
+                                log_msg(
+                                    "      🛑 [HARD-BLOCK] Hội tụ cực trị (pos/stoch) + dấu hiệu từ chối giá — non-overridable",
+                                    "error",
+                                )
+
+                            # Cả block thường VÀ hard_block đều phải SKIP
+                            wait_until_next_minute(dashboard, signal_reason=reason)
+                            continue
 
                     elif momentum_result.get('warning'):
                         log_msg(
@@ -8751,19 +8786,6 @@ def main():
                                      submission_uncertain=(uncertain == 'unknown'))
                     if uncertain == 'unknown':
                         _increment_trades_today()
-                    _send_n8n_signal_async({
-                        "event": "ENTRY",
-                        "asset": TRADING_ASSET,
-                        "side": consensus_action.upper(),
-                        "pattern": pattern_tag,
-                        "price": float(last['close']),
-                        "stars": int(setup_stars),
-                        "session": session,
-                        "expiry": f"{TRADE_EXPIRY_MINUTES}m",
-                        "brain_score": f"{locals().get('_unified_brain_score', 0.0):.1%}",
-                        "tick_push": f"{tick_info.get('aligned_push_pips', 0.0):+.2f}p" if isinstance(tick_info, dict) and tick_info.get('available') else "N/A",
-                        "time": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
-                    })
                     if uncertain == 'asset_closed':
                         log_msg(f"      Broker: asset closed -> cooldown", "warning")
                     else:
@@ -8838,6 +8860,19 @@ def main():
                         ),
                     )
                     _increment_trades_today()
+                    _send_n8n_signal_async({
+                        "event": "ENTRY",
+                        "asset": TRADING_ASSET,
+                        "side": consensus_action.upper(),
+                        "pattern": pattern_tag,
+                        "price": float(last['close']),
+                        "stars": int(setup_stars),
+                        "session": session,
+                        "expiry": f"{TRADE_EXPIRY_MINUTES}m",
+                        "brain_score": f"{locals().get('_unified_brain_score', 0.0):.1%}",
+                        "tick_push": f"{tick_info.get('aligned_push_pips', 0.0):+.2f}p" if isinstance(tick_info, dict) and tick_info.get('available') else "N/A",
+                        "time": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                    })
                     log_msg(f"      Trade ID: {trade_id} [today #{_get_trades_today()}] | "
                             f"KB tracking: {[s[0] for s in agreeing]}", "trade")
                     dashboard.update(
