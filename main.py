@@ -100,6 +100,118 @@ except ImportError as _bf_err:
     def get_broker_display_name(name=None): return "IQ Option"
     logging.warning(f"brokers framework unavailable: {_bf_err}")
 
+
+# ══════════════════════════════════════════════════════════════════════
+# [P0 FIX v9.2] SAFE GLOBAL INIT — chèn tự động
+# Fix: _flow_tracker, _knowledge_brain, meta_labeler undefined errors
+# Idempotent: chạy patch nhiều lần không gây trùng lặp
+# ══════════════════════════════════════════════════════════════════════
+
+# --- Optional imports (fail-safe) ---
+try:
+    from strategies.flow_tracker import FlowTracker as _FlowTrackerClass
+    _HAS_FLOW_TRACKER = True
+except ImportError:
+    _FlowTrackerClass = None
+    _HAS_FLOW_TRACKER = False
+
+try:
+    from strategies.flow_router import FlowRouter as _FlowRouterClass
+    _HAS_FLOW_ROUTER = True
+except ImportError:
+    _FlowRouterClass = None
+    _HAS_FLOW_ROUTER = False
+
+try:
+    from trading.knowledge_brain import KnowledgeBrain as _KBClass
+    _HAS_KB_CLASS = True
+except ImportError:
+    _KBClass = None
+    _HAS_KB_CLASS = False
+
+# --- NullObject sentinels (tránh AttributeError khi module thiếu) ---
+class _NullFlowTracker:
+    def track(self, *a, **k): return None
+    def check_expired(self, *a, **k): return 0
+    def pending_count(self, *a, **k): return 0
+    def get_pending_summary(self, *a, **k): return {"total": 0, "by_pattern": {}}
+
+class _NullFlowRouter:
+    def get_mode(self, *a, **k): return "SHADOW"
+    def is_live(self, *a, **k): return False
+    def record_result(self, *a, **k): return None
+    def register_discovery(self, *a, **k): return None
+
+# --- Global placeholders ---
+_flow_tracker = None
+_flow_router = None
+_knowledge_brain = None
+meta_labeler = None
+_meta_brain = None
+_ai_meta_labeler = None
+
+# --- PA_CORRELATION_GROUPS fallback ---
+if 'PA_CORRELATION_GROUPS' not in globals():
+    PA_CORRELATION_GROUPS = [
+        ('reversal_bull', ['Engulfing', 'MornStar', 'MorningStar', 'Star',
+                           'Pinbar', 'Tweezer', 'Harami', 'Piercing',
+                           'BeltHold', '3Inside', 'ThreeInside']),
+        ('reversal_bear', ['Engulfing', 'EveStar', 'EveningStar', 'Star',
+                           'Pinbar', 'Tweezer', 'Harami', 'DarkCloud',
+                           'BeltHold', '3Inside', 'ThreeInside']),
+        ('continuation', ['Marubozu', 'Railway', '3Soldiers', 'ThreeSoldiers',
+                          'ThreeMethods', 'Mau-M', 'M', 'TightBox_BreakRetest']),
+        ('flow',         ['OrderBlock', 'FVG_Pullback', 'LiquiditySweep',
+                          'Fakey', '3BarExhaustion']),
+    ]
+
+# --- ENABLE sync ---
+if not _HAS_KB_CLASS:
+    ENABLE_KNOWLEDGE_BRAIN = False
+
+# --- Lazy accessors (NullObject fallback) ---
+def _get_flow_tracker():
+    global _flow_tracker
+    if _flow_tracker is not None:
+        return _flow_tracker
+    if not _HAS_FLOW_TRACKER:
+        _flow_tracker = _NullFlowTracker()
+        return _flow_tracker
+    try:
+        _flow_tracker = _FlowTrackerClass()
+    except Exception:
+        _flow_tracker = _NullFlowTracker()
+    return _flow_tracker
+
+def _get_flow_router():
+    global _flow_router
+    if _flow_router is not None:
+        return _flow_router
+    if not _HAS_FLOW_ROUTER:
+        _flow_router = _NullFlowRouter()
+        return _flow_router
+    try:
+        _flow_router = _FlowRouterClass()
+    except Exception:
+        _flow_router = _NullFlowRouter()
+    return _flow_router
+
+# ══════════════════════════════════════════════════════════════════════
+# --- Eager init (fix _flow_tracker always None bug) ---
+try:
+    _flow_tracker = _get_flow_tracker()
+    _flow_router = _get_flow_router()
+except Exception:
+    pass
+
+# --- v3: Weekend fetch skip config ---
+IS_WEEKEND_SKIP_FETCH = True   # Skip fetch when market UNKNOWN + weekend
+WEEKEND_FETCH_INTERVAL_SEC = 300  # Chỉ fetch lại mỗi 5 phút khi weekend
+_weekend_last_fetch_ts = [0.0]  # mutable để update trong scan
+
+# END [P0 FIX v9.2]
+# ══════════════════════════════════════════════════════════════════════
+
 def _emit_trade_debug_event(event, scan_context=None, **details):
     context = scan_context or {}
     payload = {
@@ -596,7 +708,8 @@ def _get_pa_weight_adaptive(pa_names, action, context):
         return 0.0
     
     # Nếu KB không available → fallback static
-    if not ENABLE_KNOWLEDGE_BRAIN or _knowledge_brain is None:
+    _kb = globals().get("_knowledge_brain")
+    if not ENABLE_KNOWLEDGE_BRAIN or _kb is None:
         return _get_pa_weight(pa_names)
     
     # Dedup theo group (giữ logic cũ)
@@ -619,7 +732,7 @@ def _get_pa_weight_adaptive(pa_names, action, context):
         
         # Lấy KB score cho pattern này
         try:
-            kb_score, fallback, _err = _knowledge_brain.score_with_status(
+            kb_score, fallback, _err = _kb.score_with_status(
                 name, action, context or {}, source="live"
             )
         except Exception:
@@ -5837,7 +5950,7 @@ def main():
                 for s in sigs:
                     base_w = 2 if s[0] in STRONG_REVERSAL_PATTERNS else 1
                     try:
-                        q, kb_fallback, kb_error = _knowledge_brain.score_with_status(
+                        q, kb_fallback, kb_error = _kb.score_with_status(
                             s[0], s[1], kb_ctx_side, source="live"
                         )
                         if kb_fallback:
