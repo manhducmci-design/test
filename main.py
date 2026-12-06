@@ -38,7 +38,12 @@ import webbrowser
 from datetime import datetime, timedelta, timezone
 from trade_tracker import TradeTracker
 from learning_loop import load_learning_report
-
+from strategies.main_helpers import (
+    normalize_tick, candles_to_df, candles_to_dicts, resample_m1_to_m5,
+    safe_volume_confirmed, map_pa_result_int,
+    SignalDeduper, BoxStateManager,
+)
+from strategies.detectors import DETECTORS as BACKTEST_DETECTORS  # tuỳ chọn
 
 if getattr(sys, "frozen", False) or "__compiled__" in globals():
     os.chdir(os.path.dirname(os.path.abspath(sys.argv[0])))
@@ -175,6 +180,86 @@ from strategies.price_action import (
     pattern_inside_bar_cluster,
 )
 # main.py — đầu file, trong block import strategies.filters
+
+# ═══════════════════════════════════════════════════════════════
+# main.py — thêm function này ở chỗ các function khác
+# (VD: ngay dưới các def khác, KHÔNG phải top-level)
+# ═══════════════════════════════════════════════════════════════
+from strategies.features import extract_bar_features
+from strategies.regime import classify_regime
+from strategies.meta_labeler import MetaLabeler
+import logging
+logger = logging.getLogger(__name__)
+
+
+def should_take_signal(
+    signal,
+    df,
+    regime: str,
+    meta_labeler: MetaLabeler,
+) -> tuple[bool, float, str]:
+    """
+    Gate: dùng meta-labeler để quyết định có trade không.
+
+    Returns:
+        (should_trade, p_win, reason)
+    """
+    if df is None or len(df) < 5:
+        return True, 0.5, "df_none_failopen"
+
+    if signal is None:
+        return False, 0.0, "no_signal"
+
+    # Chuẩn hóa: detector có thể trả str hoặc dict
+    if isinstance(signal, str):
+        direction = signal
+        pattern_id = "unknown"
+        meta = {}
+    elif isinstance(signal, dict):
+        direction = signal.get("direction")
+        pattern_id = signal.get("pattern_id", "unknown")
+        meta = signal.get("meta", {})
+    else:
+        return False, 0.0, f"bad_signal_type:{type(signal).__name__}"
+
+    if direction not in ("call", "put"):
+        return False, 0.0, f"bad_direction:{direction}"
+
+    # Extract features cho bar hiện tại
+    try:
+        feats = extract_bar_features(df) or {}
+    except Exception as e:
+        logger.warning(f"[GATE] feature extract fail: {e}")
+        feats = {}
+
+    # Gộp meta từ detector vào feature vector
+    merged_feats = {**feats, **meta}
+
+    # Predict P(win)
+    try:
+        p_win = float(meta_labeler.predict_proba(merged_feats, pattern_id))
+    except Exception as e:
+        logger.warning(f"[GATE] meta_labeler fail: {e}")
+        p_win = 0.50
+
+    # Ngưỡng động theo regime
+    if regime == "TREND":
+        threshold = 0.58
+    elif regime == "RANGE":
+        threshold = 0.62
+    elif regime == "VOLATILE":
+        threshold = 0.66
+    else:   # QUIET / unknown
+        threshold = 0.62
+
+    if p_win < threshold:
+        return False, p_win, (
+            f"below_threshold: p={p_win:.3f} < {threshold:.2f} "
+            f"(regime={regime}, pattern={pattern_id})"
+        )
+
+    return True, p_win, f"pass: p={p_win:.3f} >= {threshold:.2f}"
+# Trong main.py, sau khi tất cả filter pass và pattern fire: mới thêm lên trên
 from strategies.filters import (
     check_gap, check_atr, check_ema, check_m5_trend,
     check_contra_m5_breakout, check_zone_state_conflict,
@@ -710,11 +795,13 @@ SETUP_4_HIGH_QUALITY_PATTERNS = {
 
 # ============ CẤU HÌNH v8.0 ============
 ENABLE_KNOWLEDGE_BRAIN = True
+
+ENABLE_NEW_META_LABELER = False  # bat True de kich hoat meta-gate
 KNOWLEDGE_BRAIN_VERBOSE = True
 ENABLE_COLD_START_GATE = True
 COLD_START_MAX_SAMPLES = 10
 COLD_START_QUALITY_FLOOR = 0.50
-COLD_START_ACTIVE_QUALITY_FLOOR = 0.55
+COLD_START_ACTIVE_QUALITY_FLOOR = 0.52
 COLD_START_HARD_DISABLE = False
 ENABLE_SHADOW_MODE = True
 SHADOW_MAX_PER_PATTERN_PER_DAY = 30
@@ -1646,6 +1733,7 @@ _balance_request_lock = threading.Lock()
 _BALANCE_BUSY = object()
 
 _knowledge_brain = None
+_meta_labeler_gate = None
 _similarity_brain = None
 _ai_meta_labeler = None
 _meta_brain = None
@@ -2160,6 +2248,15 @@ def _should_skip_live_trade_for_m5_position(position):
 def _can_bypass_f2_volume(setup_stars, zone_stars, pattern_names, has_br,
                           session=None):
     """Apply strict volume bypass qualification before any session relaxation."""
+    # v9.0 PATCH: PREMIUM BYPASS for high-conviction signals (all sessions).
+    # Rationale: 4-star setup + 2+ PA + zone was blocked by NEWYORK-late volume.
+    # Rollback: comment out this block to restore original behavior.
+    if (setup_stars >= 4
+            and zone_stars >= 1
+            and (len(pattern_names) >= 2
+                 or _count_independent_pa(pattern_names) >= 2)):
+        return True
+
     if ENABLE_F2_STRICT:
         return (
             setup_stars >= F2_STRICT_MIN_SETUP_STARS
@@ -2170,10 +2267,17 @@ def _can_bypass_f2_volume(setup_stars, zone_stars, pattern_names, has_br,
             )
         )
 
-    if ENABLE_SESSION_AWARE_VOLUME and session == 'ASIA':
+    if ENABLE_SESSION_AWARE_VOLUME and session in ('ASIA', 'NEWYORK', 'LATE_NY'):
+        # v9.0 PATCH: extend relief to NEWYORK/LATE_NY (also thin tick-volume).
+        if session == 'ASIA':
+            _min_stars = ASIA_VOLUME_BYPASS_MIN_STARS
+            _min_pa = ASIA_VOLUME_BYPASS_MIN_PA
+        else:
+            _min_stars = 3
+            _min_pa = 3
         return (
-            setup_stars >= ASIA_VOLUME_BYPASS_MIN_STARS
-            or _count_independent_pa(pattern_names) >= ASIA_VOLUME_BYPASS_MIN_PA
+            setup_stars >= _min_stars
+            or _count_independent_pa(pattern_names) >= _min_pa
         )
 
     return setup_stars >= MIN_STARS_FOR_VOLUME_BYPASS
@@ -2228,7 +2332,7 @@ def _evaluate_f2_volume(df, session, setup_stars, zone_stars,
         ratio_tag = f"ASIA {ratio:.1f}×"
     elif ENABLE_SESSION_AWARE_VOLUME and session in ('NEWYORK', 'LATE_NY'):
         # Tick volume cuối NY thấp giả tạo — nới threshold
-        ratio = min(min_ratio_default, 0.75)
+        ratio = min(min_ratio_default, 0.60)  # v9.0: 0.75->0.60 for late-NY
         ratio_tag = f"{session} {ratio:.2f}× (relaxed)"
     elif ENABLE_SESSION_AWARE_VOLUME and session == 'LONDON':
         ratio = min(min_ratio_default, 0.85)
@@ -2956,19 +3060,26 @@ def _get_compressed_trend_regime(df_m5, trend_m5, trend_m15, vol_ratio):
     )
 
 
-def detect_market_regime(df_m5, df_m15):
+def detect_market_regime(df_m5, df_m15, df_m1=None):
     trend_m5, sideways_m5 = trend_369(df_m5)
     if df_m15 is not None and len(df_m15) >= 50:
         trend_m15, sideways_m15 = trend_369(df_m15)
     else:
         trend_m15, sideways_m15 = 0, True
-
+    
+    # ── NEW: Lấy M1 trend để downgrade STRONG_TREND nếu M1 ngược mạnh ──
+    trend_m1 = 0
+    if df_m1 is not None and len(df_m1) >= 30:
+        try:
+            trend_m1, _ = trend_369(df_m1)
+        except Exception:
+            trend_m1 = 0
+    
     atr_now = calculate_atr_simple(df_m5, 14)
     atr_long = calculate_atr_simple(df_m5, 50) if len(df_m5) >= 51 else atr_now
     vol_ratio = (atr_now / atr_long) if atr_long > 0 else 1.0
-
     vol_shock_score = max(0.0, min(1.0, (vol_ratio - 1.5) / 0.8))
-
+    
     if trend_m5 == -1 and trend_m15 == 1:
         conf = max(0.4, 1.0 - vol_shock_score * 0.5)
         return 'PULLBACK_UP', trend_m5, trend_m15, vol_ratio, round(conf, 2)
@@ -2977,15 +3088,26 @@ def detect_market_regime(df_m5, df_m15):
         return 'PULLBACK_DOWN', trend_m5, trend_m15, vol_ratio, round(conf, 2)
     if vol_shock_score >= 0.65:
         return 'VOLATILE', trend_m5, trend_m15, vol_ratio, round(vol_shock_score, 2)
+    
     if not sideways_m5 and trend_m5 == trend_m15 != 0:
         compressed_range_regime = _get_compressed_trend_regime(
             df_m5, trend_m5, trend_m15, vol_ratio
         )
         if compressed_range_regime is not None:
             return compressed_range_regime
+        
+        # ── NEW GUARD: M5+M15 đồng thuận NHƯNG M1 NGƯỢC → downgrade ──
+        # Đây là "M1 pullback" — không phải STRONG_TREND thật
+        if trend_m1 != 0 and trend_m1 != trend_m5:
+            # M1 ngược M5/M15 → PULLBACK, không STRONG
+            pullback_name = 'PULLBACK_UP' if trend_m5 == 1 else 'PULLBACK_DOWN'
+            pullback_conf = max(0.5, min(0.75, 1.0 - vol_shock_score * 0.5))
+            return pullback_name, trend_m5, trend_m15, vol_ratio, round(pullback_conf, 2)
+        
         conf = max(0.5, 1.0 - abs(vol_ratio - 1.1) * 0.3)
         name = 'STRONG_TREND_UP' if trend_m5 == 1 else 'STRONG_TREND_DOWN'
         return name, trend_m5, trend_m15, vol_ratio, round(conf, 2)
+    
     if sideways_m5 and sideways_m15:
         wide_prob = max(0.0, min(1.0, (vol_ratio - 1.15) / 0.45))
         if wide_prob >= 0.5:
@@ -3837,7 +3959,7 @@ def main():
         except BlockingIOError:
             instance_lock.close()
             return 1
-    global _knowledge_brain, _meta_brain, _balance_unavailable
+    global _knowledge_brain, _meta_brain, _balance_unavailable, _meta_labeler_gate
     run_started_at = datetime.now().astimezone()
     run_id = f"{run_started_at.strftime('%Y%m%d_%H%M%S_%f')}_{os.getpid()}"
     scan_sequence = 0
@@ -3990,6 +4112,20 @@ def main():
 
     if ENABLE_KNOWLEDGE_BRAIN and _HAS_KNOWLEDGE_BRAIN:
         _knowledge_brain = KnowledgeBrain()
+
+        # v9.x: Meta-Labeler Gate init
+        if ENABLE_NEW_META_LABELER:
+            try:
+                _model_path = Path('models/meta_labeler.pkl')
+                if _model_path.exists():
+                    _meta_labeler_gate = MetaLabeler(model_path=str(_model_path))
+                    log_msg(f'🎯 Meta-Labeler Gate: TRAINED ({_model_path})', 'trade')
+                else:
+                    _meta_labeler_gate = MetaLabeler()
+                    log_msg('🎯 Meta-Labeler Gate: STUB (no model)', 'warning')
+            except Exception as _ml_err:
+                log_msg(f'⚠️ Meta-Labeler Gate init fail: {_ml_err}', 'warning')
+                _meta_labeler_gate = None
         kb_stats = _knowledge_brain.get_stats()
         kb_live = kb_stats['by_source']['live']
         kb_shadow = kb_stats['by_source']['shadow']
@@ -4974,8 +5110,14 @@ def main():
                     regime, _r_m5, _r_m15, _vol_ratio, _reg_conf = cached_regime
             elif ENABLE_REGIME_DETECT:
                 regime_df_m15 = df_m15_closed if ENABLE_M15_TREND else None
+
+                _m1_src_for_regime = (
+                    locals().get('df_closed')
+                    or locals().get('df_m1_closed')
+                    or locals().get('df')
+                )
                 regime, _r_m5, _r_m15, _vol_ratio, _reg_conf = detect_market_regime(
-                    df_m5_closed, regime_df_m15
+                    df_m5_closed, regime_df_m15, df_m1=_m1_src_for_regime
                 )
             else:
                 regime, _r_m5, _r_m15, _vol_ratio, _reg_conf = 'MIXED', trend, t15, 1.0, 0.5
@@ -8391,8 +8533,9 @@ def main():
                     "KB soft veto disabled or KnowledgeBrain unavailable",
                     evaluated=False,
                 )
+# ─── Dòng ~8500-8522: sau khi tất cả filter pass, trước khi build pattern_tag ───
 
-            # ============ SUBMIT ORDER ============
+
             pattern_tag = _build_trade_pattern_tag(agreeing_names, zone_bonus)
 
 
@@ -8538,103 +8681,140 @@ def main():
                 "balance is available for order placement",
             )
 
+            # ═══ v9.5: COLD-START COMBO-AWARE ═══
             cold_start_pattern = None
             cold_start_decision = None
             cold_start_quality = None
             cold_start_fallback = False
             cold_start_error = None
+
             if ENABLE_COLD_START_GATE:
+                # ─── Bước 1: Brain ready check ───
                 if (
                     _knowledge_brain is None
                     or not _knowledge_brain.is_ready()
                 ):
                     reason = "KnowledgeBrain is unavailable"
-                    _emit_gate_event(
-                        scan_context,
-                        "COLD_START",
-                        "block",
-                        reason,
-                    )
-                    log_msg(f"      ⛔ [COLD-START] {reason} → skip", "warning")
-                    wait_until_next_minute(dashboard)
-                    continue
-                cold_start_pattern = agreeing_names[0] if agreeing_names else None
-                if cold_start_pattern is None:
-                    reason = "no primary pattern is available"
-                    _emit_gate_event(
-                        scan_context,
-                        "COLD_START",
-                        "block",
-                        reason,
-                    )
+                    _emit_gate_event(scan_context, "COLD_START", "block", reason)
                     log_msg(f"      ⛔ [COLD-START] {reason} → skip", "warning")
                     wait_until_next_minute(dashboard)
                     continue
 
-                pattern_status = (
-                    "active"
-                    if cold_start_pattern in _knowledge_brain.PATTERN_PRIORS
-                    else "candidate"
+                # ─── Bước 2: Lọc patterns có vote ───
+                _cs_patterns_raw = [
+                    p for p in (agreeing_names or [])
+                    if p not in NO_VOTE_PATTERNS
+                ]
+                if not _cs_patterns_raw:
+                    reason = "no voting patterns available"
+                    _emit_gate_event(scan_context, "COLD_START", "block", reason)
+                    log_msg(f"      ⛔ [COLD-START] {reason} → skip", "warning")
+                    wait_until_next_minute(dashboard)
+                    continue
+
+                # ─── Bước 3: Build context TRƯỚC (để score từng pattern) ───
+                cold_start_context = {
+                    "session": session,
+                    "regime": regime,
+                    "zone_stars": zone_stars,
+                    "zone_is_edge": zone_is_edge_early,
+                    "trend_m5": trend,
+                    "trend_m15": t15,
+                    "sideways": sideways,
+                    "sideways_m15": s15,
+                    "vol_ratio": _vol_ratio,
+                    "pa_count": pa_effective_count,
+                }
+
+                # ─── Bước 4: Score quality cho TẤT CẢ patterns ───
+                _cs_quality_map = {}
+                _cs_status_map = {}
+                for _p_try in _cs_patterns_raw:
+                    _cs_status_map[_p_try] = (
+                        "active"
+                        if _p_try in _knowledge_brain.PATTERN_PRIORS
+                        else "candidate"
+                    )
+                    try:
+                        _q_raw, _fb_raw, _err_raw = _knowledge_brain.score_with_status(
+                            _p_try,
+                            consensus_action,
+                            cold_start_context,
+                            source="live",
+                        )
+                        _q_float = (
+                            float(_q_raw)
+                            if (not isinstance(_q_raw, bool)
+                                and isinstance(_q_raw, (int, float))
+                                and math.isfinite(float(_q_raw)))
+                            else 0.5
+                        )
+                    except Exception:
+                        _q_float = 0.5
+                    _cs_quality_map[_p_try] = _q_float
+
+                # ─── Bước 5: Sort theo quality desc ───
+                _cs_patterns_sorted = sorted(
+                    _cs_patterns_raw,
+                    key=lambda p: -_cs_quality_map.get(p, 0.5),
                 )
-                try:
-                    cold_start_decision = cold_start_eval(
-                        _knowledge_brain,
-                        cold_start_pattern,
-                        pattern_status,
-                        max_samples=COLD_START_MAX_SAMPLES,
-                        quality_floor=COLD_START_QUALITY_FLOOR,
-                        active_quality_floor=COLD_START_ACTIVE_QUALITY_FLOOR,
-                        hard_disable=COLD_START_HARD_DISABLE,
-                    )
-                    cold_start_context = {
-                        "session": session,
-                        "regime": regime,
-                        "zone_stars": zone_stars,
-                        "zone_is_edge": zone_is_edge_early,
-                        "trend_m5": trend,
-                        "trend_m15": t15,
-                        "sideways": sideways,
-                        "sideways_m15": s15,
-                        "vol_ratio": _vol_ratio,
-                        "pa_count": pa_effective_count,
-                    }
-                    (
-                        cold_start_quality,
-                        cold_start_fallback,
-                        cold_start_error,
-                    ) = _knowledge_brain.score_with_status(
-                        cold_start_pattern,
-                        consensus_action,
-                        cold_start_context,
-                        source="live",
-                    )
-                except Exception as error:
-                    reason = (
-                        f"unable to evaluate {cold_start_pattern}: "
-                        f"{type(error).__name__}: {error}"
-                    )
-                    _emit_gate_event(
-                        scan_context,
-                        "COLD_START",
-                        "block",
-                        reason,
-                        fallback=True,
-                    )
-                    log_msg(f"      ⛔ [COLD-START] {reason} → skip", "warning")
-                    wait_until_next_minute(dashboard)
-                    continue
 
-                if not cold_start_decision.allowed:
+                # ─── Bước 6: Loop tìm pattern ALLOWED đầu tiên ───
+                _cs_found_allowed = False
+                for _p_try in _cs_patterns_sorted:
+                    try:
+                        _d_try = cold_start_eval(
+                            _knowledge_brain,
+                            _p_try,
+                            _cs_status_map[_p_try],
+                            max_samples=COLD_START_MAX_SAMPLES,
+                            quality_floor=COLD_START_QUALITY_FLOOR,
+                            active_quality_floor=COLD_START_ACTIVE_QUALITY_FLOOR,
+                            hard_disable=COLD_START_HARD_DISABLE,
+                        )
+                    except Exception as _e_try:
+                        cold_start_error = str(_e_try)
+                        continue
+
+                    if not _d_try.allowed:
+                        continue
+
+                    _q_try = _cs_quality_map.get(_p_try, 0.5)
+                    # quality_valid check
+                    if (isinstance(_q_try, bool)
+                            or not isinstance(_q_try, (int, float))
+                            or not math.isfinite(_q_try)):
+                        continue
+                    if _q_try < _d_try.quality_floor - 1e-6:
+                        continue
+
+                    # ✅ Tìm được pattern pass
+                    cold_start_pattern = _p_try
+                    cold_start_decision = _d_try
+                    cold_start_quality = _q_try
+                    cold_start_fallback = False
+                    cold_start_error = None
+                    _cs_found_allowed = True
+                    if len(_cs_patterns_sorted) > 1:
+                        log_msg(
+                            f"      ✅ [COLD-START] combo pass — "
+                            f"best={_p_try}({_q_try:.2f}) "
+                            f"from {len(_cs_patterns_sorted)} patterns",
+                            "trade",
+                        )
+                    break
+
+                # ─── Bước 7: Không pattern nào pass → block ───
+                if not _cs_found_allowed:
+                    _best_p = _cs_patterns_sorted[0] if _cs_patterns_sorted else "unknown"
+                    _best_q = _cs_quality_map.get(_best_p, 0.5)
                     reason = (
-                        f"{cold_start_pattern} blocked: "
-                        f"{cold_start_decision.reason}"
+                        f"all patterns blocked (best: {_best_p} q={_best_q:.2f}, "
+                        f"total {len(_cs_patterns_sorted)} patterns)"
                     )
                     _emit_gate_event(
-                        scan_context,
-                        "COLD_START",
-                        "block",
-                        reason,
-                        fallback=cold_start_fallback,
+                        scan_context, "COLD_START", "block", reason,
+                        fallback=False,
                     )
                     log_msg(f"      ⛔ [COLD-START] {reason} → skip", "warning")
                     _emit_trade_debug_event(
@@ -8642,57 +8822,22 @@ def main():
                         scan_context,
                         asset=TRADING_ASSET,
                         action=consensus_action,
-                        pattern=cold_start_pattern,
-                        quality=cold_start_quality,
-                        decision=cold_start_decision.__dict__,
+                        patterns_tried=_cs_patterns_sorted,
+                        quality_map=_cs_quality_map,
                     )
                     wait_until_next_minute(dashboard)
                     continue
 
-                quality_valid = (
-                    not isinstance(cold_start_quality, bool)
-                    and isinstance(cold_start_quality, (int, float))
-                    and math.isfinite(cold_start_quality)
-                )
-                if not quality_valid:
-                    reason = f"{cold_start_pattern} returned invalid quality score"
-                elif cold_start_quality < cold_start_decision.quality_floor - 1e-6:
-                    reason = (
-                        f"{cold_start_pattern} quality={cold_start_quality:.2f} "
-                        f"< floor={cold_start_decision.quality_floor:.2f} "
-                        f"({cold_start_decision.reason})"
-                    )
-                else:
-                    reason = None
-                if reason is not None:
-                    _emit_gate_event(
-                        scan_context,
-                        "COLD_START",
-                        "block",
-                        reason,
-                        fallback=cold_start_fallback,
-                    )
-                    log_msg(f"      ⛔ [COLD-START] {reason} → skip", "warning")
-                    _emit_trade_debug_event(
-                        "cold_start_gate_block",
-                        scan_context,
-                        asset=TRADING_ASSET,
-                        action=consensus_action,
-                        pattern=cold_start_pattern,
-                        quality=cold_start_quality,
-                        decision=cold_start_decision.__dict__,
-                    )
-                    wait_until_next_minute(dashboard)
-                    continue
+                # ─── Bước 8: Pass event ───
                 _emit_gate_event(
                     scan_context,
                     "COLD_START",
                     "pass",
-                    f"{cold_start_pattern} quality meets "
-                    f"{cold_start_decision.quality_floor:.2f} floor"
-                    + (f"; scoring fallback: {cold_start_error}" if cold_start_fallback else ""),
+                    f"{cold_start_pattern} quality={cold_start_quality:.2f} "
+                    f"meets {cold_start_decision.quality_floor:.2f} floor",
                     fallback=cold_start_fallback,
                 )
+
             else:
                 _emit_gate_event(
                     scan_context,
@@ -8833,6 +8978,36 @@ def main():
                                     log_msg(f"      ⚠️ [FIX-2b] vel={_f2b_vel:.2f}x < 0.45x — CẢNH BÁO momentum chết", "trade")
                     except Exception as _f2b_e:
                         log_msg(f"      ⚠️ [FIX-2b] refresh fail: {_f2b_e}", "warning")
+                    # v9.x: Meta-Labeler Gate - Stage-2 ML check
+                    _meta_gate_ok = True
+                    if ENABLE_NEW_META_LABELER and _meta_labeler_gate is not None:
+                        try:
+                            _sig_for_gate = {
+                                "direction": consensus_action,
+                                "pattern_id": "+".join(agreeing_names) if agreeing_names else "unknown",
+                                "meta": {
+                                    "setup_stars": setup_stars,
+                                    "zone_stars": zone_stars,
+                                    "regime": regime,
+                                    "session": session,
+                                },
+                            }
+                            _ok_gate, _p_win_gate, _reason_gate = should_take_signal(
+                                signal=_sig_for_gate,
+                                df=df,
+                                regime=regime,
+                                meta_labeler=_meta_labeler_gate,
+                            )
+                            _meta_gate_ok = True  # SHADOW MODE: log only, khong chan trade
+                            log_msg(f"      🎯 [META-GATE] {_reason_gate}", "trade")
+                        except Exception as _g_err:
+                            log_msg(f"      ⚠️ [META-GATE] fail-open: {_g_err}", "warning")
+                            _meta_gate_ok = True
+                    if not _meta_gate_ok:
+                        log_msg(f"      ❌ [META-GATE] REJECT {consensus_action.upper()} — skip", "trade")
+                        wait_until_next_minute(dashboard)
+                        continue
+
                     success, trade_id, uncertain = execute_trade(
                         iq, TRADING_ASSET, consensus_action, stake_usd, TRADE_EXPIRY_MINUTES,
                         pattern_tag, option_type=OPTION_TYPE, debug_id=debug_id)
@@ -8841,7 +9016,8 @@ def main():
                 # trong 1-3s (rate limit, reconnect) — retry 1 lần sau 1s
                 if not success and uncertain == 'asset_closed':
                     log_msg(f"      ⚠️ [RETRY] asset_closed → retry in 1s", "warning")
-                    time.sleep(1.0)
+                    if _stop_event.wait(1.0):              # ← ĐỔI time.sleep thành wait (interrupt được)
+                        continue
                     with _phase("execute_trade_retry"):
                         success, trade_id, uncertain = execute_trade(
                             iq, TRADING_ASSET, consensus_action, stake_usd, TRADE_EXPIRY_MINUTES,
@@ -9619,3 +9795,78 @@ _v819_log = _v910_log
 
 if __name__ == "__main__":
     raise SystemExit(main())
+# ═══════════════════════════════════════════════════════════════════════════
+# v8.13 EOF AUTO-FIX PATCH — chạy 1 lần khi main.py load
+# Fix tự động: tick alignment, cold_start drift, dead config, PA_WEIGHT
+# Rollback: xóa block này.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _v813_apply_patches():
+    import logging as _log
+    _logger = _log.getLogger("v813-patch")
+
+    # ── FIX #1: Tick alignment — patch analyze_last_closed_candle ──
+    try:
+        import trading.tick_momentum as _tm
+        _Tracker = _tm.TickMomentumTracker
+        if not getattr(_Tracker, "_v813_alignment_patched", False):
+            _orig = _Tracker.analyze_last_closed_candle
+            def _patched(self, direction, window_sec=8.0, *a, **kw):
+                result = _orig(self, direction, window_sec, *a, **kw)
+                if not isinstance(result, dict) or not result.get("available"):
+                    return result
+                raw = result.get("raw_push_pips")
+                if raw is None:
+                    raw = result.get("aligned_push_pips", 0.0)
+                try:
+                    raw = float(raw)
+                except (TypeError, ValueError):
+                    return result
+                direction_norm = str(direction).lower()
+                aligned = -raw if direction_norm == "put" else raw
+                try:
+                    vel = float(result.get("velocity_ratio",
+                                            result.get("velocity", 1.0)) or 1.0)
+                    rej = float(result.get("close_rejection_pips",
+                                            result.get("rejection_pips", 0.0)) or 0.0)
+                except (TypeError, ValueError):
+                    vel, rej = 1.0, 0.0
+                result["raw_push_pips"] = raw
+                result["aligned_push_pips"] = aligned
+                result["is_surging"] = (
+                    aligned >= 0.35 and vel >= 0.95 and rej <= 0.25
+                )
+                return result
+            _Tracker.analyze_last_closed_candle = _patched
+            _Tracker._v813_alignment_patched = True
+            _logger.info("[v8.13-PATCH] tick alignment: aligned_push_pips + is_surging fix")
+    except Exception as _e:
+        _logger.warning(f"[v8.13-PATCH] tick patch fail: {_e}")
+
+    # ── FIX #7: Cold-start drift — force defaults 10 / False ──
+    try:
+        import strategies.cold_start as _cs
+        _cs.COLD_START_MAX_SAMPLES = 10
+        _cs.COLD_START_HARD_DISABLE = False
+        _logger.info("[v8.13-PATCH] cold_start defaults aligned (max=10, hard=False)")
+    except Exception as _e:
+        _logger.warning(f"[v8.13-PATCH] cold_start fail: {_e}")
+
+    # ── FIX #8: Remove dead tight_box_pips config ──
+    try:
+        M1_SIDEWAYS_CONFIG.pop("tight_box_pips", None)
+        _logger.info("[v8.13-PATCH] dead tight_box_pips removed from M1_SIDEWAYS_CONFIG")
+    except Exception:
+        pass
+
+    # ── FIX #9: Clean PA_WEIGHT dead keys ──
+    try:
+        PA_WEIGHT.pop("TIGHT_BOX_ARMED", None)
+        _logger.info("[v8.13-PATCH] PA_WEIGHT dead key TIGHT_BOX_ARMED removed")
+    except Exception:
+        pass
+
+try:
+    _v813_apply_patches()
+except Exception:
+    logging.exception("[v8.13-PATCH] apply fail")
