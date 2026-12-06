@@ -2498,6 +2498,23 @@ def _check_pending_results_impl(iq, stats, risk_mgr):
             has_new = True
         except Exception as e:
             logging.error(f"Error checking trade {t.get('id','?')}: {e}")
+    # v10.x: Flow tracker check
+    if _flow_tracker is not None and _flow_router is not None:
+        try:
+            def _get_current_price():
+                iq = _iq_holder.get('iq')
+                if iq is None: return None
+                candles = call_with_timeout(
+                    get_candles, iq, TRADING_ASSET, 60, 2,
+                    timeout=TIMEOUT_GET_CANDLES, default=None, name='flow_price'
+                )
+                if candles is None or len(candles) == 0: return None
+                return float(candles.iloc[-1]['close'])
+            _flow_processed = _flow_tracker.check_expired(_flow_router, _get_current_price)
+            if _flow_processed > 0:
+                log_msg(f'      🌊 [FLOW-LEARN] Processed {_flow_processed} expired flow trades', 'trade')
+        except Exception as _fc_err:
+            log_msg(f'      ⚠️ [FLOW-CHECK] fail: {_fc_err}', 'warning')
     return has_new
 
 
