@@ -29,6 +29,7 @@ import socket
 import logging
 import os
 import threading
+import multiprocessing
 import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -1844,7 +1845,7 @@ def _v99_hard_exit_watchdog():
             time.sleep(5)
             idle = time.time() - float(_last_heartbeat.get("ts", time.time()))
             if idle > 75.0:
-                os.write(2, f"\n⚡🔄 [AUTO-RECOVERY] Vòng quét treo {idle:.0f}s > 75s → thoát sạch để khởi động lại!\n".encode())
+                os.write(2, ("[CONNECT-TIMEOUT] Login > " + str(int(timeout_sec)) + "s -> restarting!\n").encode())
                 os._exit(0)
         except Exception:
             pass
@@ -3744,18 +3745,34 @@ def _evaluate_f2_volume(df, session, setup_stars, zone_stars,
 
 # ============ 9. BROKER CONNECTION & PENDING TRADE RESOLUTION ============
 def connect_iq_with_heartbeat(broker=None, **kwargs):
-    _orig = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(15.0)
+    """Giải pháp 3 (Siêu nhẹ 0.02s): Probe mạng bằng subprocess độc lập + Hard-Kill 30s."""
     _heartbeat()
+    timeout_sec = float(globals().get("CONNECT_TOTAL_TIMEOUT", 30))
 
-    holder = {'iq': None, 'broker_obj': broker, 'exception': None}
+    b_name = getattr(broker, "name", None) or (get_broker_name() if _HAS_BROKER_FRAMEWORK else "iq")
+    probe_host = "derivws.com" if str(b_name).lower() == "deriv" else "iqoption.com"
+    import subprocess as _sp
+    try:
+        _sp.run(
+            [sys.executable, "-c", f"import socket; socket.create_connection(({probe_host!r}, 443), timeout=8.0).close()"],
+            timeout=10.0,
+            check=True,
+            stdout=_sp.DEVNULL,
+            stderr=_sp.DEVNULL,
+        )
+    except _sp.TimeoutExpired:
+        raise TimeoutError(f"Mạng tới {probe_host}:443 bị treo quá 10s — đã hủy tiến trình probe.")
+    except Exception as _pe:
+        raise ConnectionError(f"Không thể kết nối tới {probe_host}:443 ({_pe})")
+
+    # Bước 2: Đăng nhập 1 phiên duy nhất với đồng hồ giám sát cứng 30s (quá 30s -> os._exit(0) để Supervisor restart sạch)
+    result = {'iq': None, 'exception': None}
     done_ev = threading.Event()
     t_start = time.time()
     next_wait_log = t_start + CONNECT_WAIT_LOG_INTERVAL
 
     def _run():
         try:
-            socket.setdefaulttimeout(15.0)
             if _HAS_BROKER_FRAMEWORK and USE_BROKER_FRAMEWORK:
                 _b = broker
                 broker_name = getattr(_b, "name", None) or get_broker_name()
@@ -3763,50 +3780,32 @@ def connect_iq_with_heartbeat(broker=None, **kwargs):
                              broker_name, get_broker_display_name(broker_name))
                 if _b is None:
                     _b = create_broker(broker_name)
-                    holder['broker_obj'] = _b
                 _connect_broker(_b, **kwargs)
-                holder['iq'] = _b
+                result['iq'] = _b
             else:
-                holder['iq'] = connect_iq(**kwargs)
+                result['iq'] = connect_iq(**kwargs)
         except Exception as e:
-            holder['exception'] = e
+            result['exception'] = e
         finally:
             done_ev.set()
 
-    t = threading.Thread(target=_run, daemon=True, name="ConnectWorker")
+    t = threading.Thread(target=_run, daemon=True, name="BrokerConnectThread")
     t.start()
 
     while not done_ev.wait(timeout=1.0):
         now = time.time()
-        if now - t_start >= CONNECT_TOTAL_TIMEOUT:
-            # Chủ động đóng socket/websocket bên trong broker để đánh thức recv() đang bị block
-            for obj in (holder.get('iq'), holder.get('broker_obj')):
-                if obj is None:
-                    continue
-                for fn_name in ('disconnect', 'close'):
-                    fn = getattr(obj, fn_name, None)
-                    if callable(fn):
-                        try: fn()
-                        except Exception: pass
-                api = getattr(obj, 'api', None) or getattr(getattr(obj, '_client', None), 'api', None)
-                ws = getattr(api, 'websocket', None) if api is not None else None
-                if ws is not None and hasattr(ws, 'close'):
-                    try: ws.close()
-                    except Exception: pass
-            socket.setdefaulttimeout(_orig)
-            logging.error("IQ Option connection hung > %ss — closed socket & aborted attempt", CONNECT_TOTAL_TIMEOUT)
-            raise TimeoutError(f"Không thể kết nối đến IQ Option sau {CONNECT_TOTAL_TIMEOUT}s")
+        if now - t_start >= timeout_sec:
+            os.write(2, b"[CONNECT-TIMEOUT] Login timeout -> restarting!\n")
+            os._exit(0)
         _heartbeat()
         if now >= next_wait_log:
             logging.warning("IQ Option connection pending after %ss", int(now - t_start))
             next_wait_log = now + CONNECT_WAIT_LOG_INTERVAL
 
-    socket.setdefaulttimeout(_orig)
     _heartbeat()
-    if holder['exception']:
-        raise holder['exception']
-    return holder['iq']
-
+    if result['exception']:
+        raise result['exception']
+    return result['iq']
 
 # ============ CHECK PENDING ============
 def check_pending_results(iq, stats, risk_mgr):
@@ -6264,9 +6263,12 @@ def main():
             )
             break
         except Exception as _conn_err:
-            print(f'⏳ Chờ nhập thông tin kết nối mới trên Dashboard ({_conn_err})...')
+            log_msg(f"⚠️ Lỗi kết nối ({_conn_err}) → tự động thử lại sau 3s...", "warning")
             _rev = getattr(dashboard, 'connection_revision', 0)
-            while getattr(dashboard, 'connection_revision', 0) == _rev:
+            for _ in range(6):
+                if getattr(dashboard, 'connection_revision', 0) != _rev:
+                    credentials = dashboard.get_credentials()
+                    break
                 time.sleep(0.5)
     applied_conn_rev = initial_settings["connection_revision"]
     api_key = initial_settings["api_key"]
