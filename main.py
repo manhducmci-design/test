@@ -3099,6 +3099,7 @@ TRADE_LOCK_TIMEOUT = 10
 
 TIMEOUT_GET_BALANCE = 12
 TIMEOUT_CHECK_CONNECT = 5
+CONNECT_TOTAL_TIMEOUT = 30
 TIMEOUT_GET_CANDLES = 10
 TIMEOUT_EXECUTE_TRADE = 10
 CHART_LIVE_UPDATE_INTERVAL = 15
@@ -3744,15 +3745,17 @@ def _evaluate_f2_volume(df, session, setup_stars, zone_stars,
 # ============ 9. BROKER CONNECTION & PENDING TRADE RESOLUTION ============
 def connect_iq_with_heartbeat(broker=None, **kwargs):
     _orig = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(SOCKET_DEFAULT_TIMEOUT)
+    socket.setdefaulttimeout(15)
     _heartbeat()
 
-    result = {'done': False, 'iq': None, 'exception': None}
+    result = {'iq': None, 'exception': None}
+    done_ev = threading.Event()
     t_start = time.time()
     next_wait_log = t_start + CONNECT_WAIT_LOG_INTERVAL
 
     def _run():
         try:
+            socket.setdefaulttimeout(15)
             if _HAS_BROKER_FRAMEWORK and USE_BROKER_FRAMEWORK:
                 _b = broker
                 broker_name = getattr(_b, "name", None) or get_broker_name()
@@ -3767,16 +3770,17 @@ def connect_iq_with_heartbeat(broker=None, **kwargs):
         except Exception as e:
             result['exception'] = e
         finally:
-            result['done'] = True
+            done_ev.set()
 
     t = threading.Thread(target=_run, daemon=True, name="ConnectWorker")
     t.start()
-    while not result['done']:
-        t.join(timeout=1)
+
+    while not done_ev.wait(timeout=1.0):
         now = time.time()
-        if now - t_start >= 20:
-            logging.error("IQ Option connection hung > 20s — aborting attempt")
-            raise TimeoutError("connect_iq_with_heartbeat timed out after 20s")
+        if now - t_start >= CONNECT_TOTAL_TIMEOUT:
+            socket.setdefaulttimeout(_orig)
+            logging.error("IQ Option connection hung > %ss — aborting attempt", CONNECT_TOTAL_TIMEOUT)
+            raise TimeoutError(f"connect_iq không phản hồi sau {CONNECT_TOTAL_TIMEOUT}s")
         _heartbeat()
         if now >= next_wait_log:
             logging.warning("IQ Option connection pending after %ss", int(now - t_start))
