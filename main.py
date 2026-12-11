@@ -29,7 +29,6 @@ import socket
 import logging
 import os
 import threading
-import multiprocessing
 import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -1838,19 +1837,113 @@ def _configure_windowed_logging() -> None:
     if sys.stderr is None:
         sys.stderr = _LoggerStream(logging.ERROR)
 
-# [CLEAN WATCHDOG — Đồng bộ trực tiếp với _last_heartbeat chuẩn bản bak]
+# ══════════════════════════════════════════════════════════════════════
+# v9.9 CRITICAL — RESTORE NETWORK TIMEOUT + AUTO-RECOVERY
+# P10 đã bị xóa → KHÔNG có timeout network → TREO KHI SCAN
+# Bổ sung: _safe_net_call + HARD-EXIT watchdog
+# ══════════════════════════════════════════════════════════════════════
+from concurrent.futures import TimeoutError as _v99_FTimeout
+_NET_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="v99-net")
+_NET_POOL_LOCK = threading.Lock()
+_NET_TIMEOUT_COUNT = {"n": 0}
+
+def _safe_net_call(fn, *args, timeout_sec=15.0, default=None, name="net", **kwargs):
+    """v9.9: Gọi network với HARD timeout — không treo main loop > timeout_sec."""
+    global _NET_POOL
+    try:
+        with _NET_POOL_LOCK:
+            if _NET_TIMEOUT_COUNT["n"] >= 3:
+                try:
+                    log_msg(f"♻️  [NET-POOL] {_NET_TIMEOUT_COUNT['n']} timeout → recreate pool", "warning")
+                    _NET_POOL.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+                _NET_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="v99-net")
+                _NET_TIMEOUT_COUNT["n"] = 0
+        try:
+            fut = _NET_POOL.submit(fn, *args, **kwargs)
+        except Exception as e:
+            try: log_msg(f"❌ [NET-SUBMIT] {name}: {e}", "warning")
+            except Exception: pass
+            return default
+        try:
+            result = fut.result(timeout=timeout_sec)
+            with _NET_POOL_LOCK:
+                _NET_TIMEOUT_COUNT["n"] = 0
+            return result
+        except _v99_FTimeout:
+            with _NET_POOL_LOCK:
+                _NET_TIMEOUT_COUNT["n"] += 1
+            try: log_msg(f"⏱️  [NET-TIMEOUT] {name} > {timeout_sec:.0f}s → bỏ qua (count={_NET_TIMEOUT_COUNT['n']})", "warning")
+            except Exception: pass
+            return default
+        except Exception as e:
+            try: log_msg(f"❌ [NET-ERR] {name}: {type(e).__name__}: {e}", "warning")
+            except Exception: pass
+            return default
+    except Exception as e:
+        try: log_msg(f"❌ [NET-FATAL] {name}: {e}", "warning")
+        except Exception: pass
+        return default
+
+
+# Wrap network functions
+try:
+    import core.data_fetcher as _v99_df
+    import core.connection as _v99_cn
+    _v99_orig_gc  = _v99_df.get_candles
+    _v99_orig_gcr = _v99_df.get_candles_raw
+    _v99_orig_iaa = _v99_cn.is_asset_available
+
+    def _v99_gc(*a, **k):
+        return _safe_net_call(_v99_orig_gc, *a, timeout_sec=10.0, name="get_candles", default=[], **k)
+    def _v99_gcr(*a, **k):
+        return _safe_net_call(_v99_orig_gcr, *a, timeout_sec=20.0, name="get_candles_raw", default=[], **k)
+    def _v99_iaa(*a, **k):
+        return _safe_net_call(_v99_orig_iaa, *a, timeout_sec=15.0, name="is_asset_available", default=False, **k)
+
+    globals()["get_candles"] = _v99_gc
+    globals()["get_candles_raw"] = _v99_gcr
+    globals()["is_asset_available"] = _v99_iaa
+
+    if "check_connect" in globals():
+        _v99_orig_cc = globals()["check_connect"]
+        def _v99_cc(*a, **k):
+            return _safe_net_call(_v99_orig_cc, *a, timeout_sec=20.0, name="check_connect", default=False, **k)
+        globals()["check_connect"] = _v99_cc
+
+    log_msg("[v9.9] Network wrapped: get_candles(10s)/is_asset(15s)/check_connect(20s)", "trade")
+except Exception as _v99e:
+    try: log_msg(f"[v9.9] WARN net-wrap: {_v99e}", "warning")
+    except Exception: pass
+
+
+# HARD-EXIT-WATCHDOG — kill process nếu treo > 300s
 def _v99_hard_exit_watchdog():
+    threshold = 300.0
     while True:
         try:
             time.sleep(5)
-            idle = time.time() - float(_last_heartbeat.get("ts", time.time()))
-            if idle > 75.0:
-                os.write(2, ("[CONNECT-TIMEOUT] Login > " + str(int(timeout_sec)) + "s -> restarting!\n").encode())
+            idle = time.monotonic() - _HANG_WATCHDOG_STATE["last_activity"]
+            if idle > threshold:
+                try:
+                    log_msg(f"⚡🔄 [AUTO-RECOVERY] Treo {idle:.0f}s → tự khởi động lại tiến trình...", "warning")
+                except Exception:
+                    pass
+                time.sleep(0.5)
                 os._exit(0)
         except Exception:
             pass
 
-threading.Thread(target=_v99_hard_exit_watchdog, daemon=True, name="HardExitWatchdog").start()
+try:
+    threading.Thread(target=_v99_hard_exit_watchdog, daemon=True, name="HardExitWatchdog").start()
+    log_msg("[v9.9] Hard-exit-watchdog armed (threshold=300s)", "trade")
+except Exception:
+    pass
+# ══════════════════════════════════════════════════════════════════════
+
+
+
 # ══════════════════════════════════════════════════════════════════════
 # [v9.10 EXIT-INTERCEPT] — Bắt sys.exit / os._exit để biết AI KILL BOT
 # Log cho thấy bot chết sau LICENSE heartbeat denied → cần biết call site
@@ -1878,7 +1971,14 @@ def _v910_sys_exit(code=0):
 
 def _v910_os_exit(code=0):
     try:
-        os.write(2, f"\n[FORCE-EXIT] os._exit({code}) triggered — restarting cleanly!\n".encode())
+        log_msg(f"💀 [EXIT-INTERCEPT] os._exit({code}) called from:", "critical")
+        for _line in _v910_tb.format_stack()[-20:]:
+            log_msg(_line.rstrip(), "critical")
+        try:
+            logging.shutdown()
+        except Exception:
+            pass
+        time.sleep(1.0)
     except Exception:
         pass
     return _v910_orig_os_exit(code)
@@ -3100,7 +3200,6 @@ TRADE_LOCK_TIMEOUT = 10
 
 TIMEOUT_GET_BALANCE = 12
 TIMEOUT_CHECK_CONNECT = 5
-CONNECT_TOTAL_TIMEOUT = 30
 TIMEOUT_GET_CANDLES = 10
 TIMEOUT_EXECUTE_TRADE = 10
 CHART_LIVE_UPDATE_INTERVAL = 15
@@ -3291,16 +3390,12 @@ def _fetch_candles_parallel(iq):
                 M15_CANDLE_NUMBER,
                 timeout=TIMEOUT_GET_CANDLES, default=None, name="M15")
 
-    try:
-        df = fut_m1.result(timeout=12)
-        df_m5 = fut_m5.result(timeout=12) if fut_m5 else cached_m5['df']
-        if need_m15:
-            df_m15 = fut_m15.result(timeout=12) if fut_m15 else cached_m15['df']
-        else:
-            df_m15 = None
-    except Exception as _fe_to:
-        os.write(2, f"\n⚠️ [FETCH-TIMEOUT] Lấy nến quá 12s ({type(_fe_to).__name__}) → thoát sạch làm mới kết nối!\n".encode())
-        os._exit(0)
+    df = fut_m1.result()
+    df_m5 = fut_m5.result() if fut_m5 else cached_m5['df']
+    if need_m15:
+        df_m15 = fut_m15.result() if fut_m15 else cached_m15['df']
+    else:
+        df_m15 = None
 
     fetched_at = time.time()
     if fut_m5 and df_m5 is not None:
@@ -3745,29 +3840,11 @@ def _evaluate_f2_volume(df, session, setup_stars, zone_stars,
 
 # ============ 9. BROKER CONNECTION & PENDING TRADE RESOLUTION ============
 def connect_iq_with_heartbeat(broker=None, **kwargs):
-    """Giải pháp 3 (Siêu nhẹ 0.02s): Probe mạng bằng subprocess độc lập + Hard-Kill 30s."""
+    _orig = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(SOCKET_DEFAULT_TIMEOUT)
     _heartbeat()
-    timeout_sec = float(globals().get("CONNECT_TOTAL_TIMEOUT", 30))
 
-    b_name = getattr(broker, "name", None) or (get_broker_name() if _HAS_BROKER_FRAMEWORK else "iq")
-    probe_host = "derivws.com" if str(b_name).lower() == "deriv" else "iqoption.com"
-    import subprocess as _sp
-    try:
-        _sp.run(
-            [sys.executable, "-c", f"import socket; socket.create_connection(({probe_host!r}, 443), timeout=8.0).close()"],
-            timeout=10.0,
-            check=True,
-            stdout=_sp.DEVNULL,
-            stderr=_sp.DEVNULL,
-        )
-    except _sp.TimeoutExpired:
-        raise TimeoutError(f"Mạng tới {probe_host}:443 bị treo quá 10s — đã hủy tiến trình probe.")
-    except Exception as _pe:
-        raise ConnectionError(f"Không thể kết nối tới {probe_host}:443 ({_pe})")
-
-    # Bước 2: Đăng nhập 1 phiên duy nhất với đồng hồ giám sát cứng 30s (quá 30s -> os._exit(0) để Supervisor restart sạch)
-    result = {'iq': None, 'exception': None}
-    done_ev = threading.Event()
+    result = {'done': False, 'iq': None, 'exception': None}
     t_start = time.time()
     next_wait_log = t_start + CONNECT_WAIT_LOG_INTERVAL
 
@@ -3787,25 +3864,27 @@ def connect_iq_with_heartbeat(broker=None, **kwargs):
         except Exception as e:
             result['exception'] = e
         finally:
-            done_ev.set()
+            result['done'] = True
 
-    t = threading.Thread(target=_run, daemon=True, name="BrokerConnectThread")
+    t = threading.Thread(target=_run, daemon=True, name="ConnectWorker")
     t.start()
-
-    while not done_ev.wait(timeout=1.0):
+    while not result['done']:
+        t.join(timeout=1)
         now = time.time()
-        if now - t_start >= timeout_sec:
-            os.write(2, b"[CONNECT-TIMEOUT] Login timeout -> restarting!\n")
-            os._exit(0)
+        if now - t_start >= 20:
+            logging.error("IQ Option connection hung > 20s — aborting attempt")
+            raise TimeoutError("connect_iq_with_heartbeat timed out after 20s")
         _heartbeat()
         if now >= next_wait_log:
             logging.warning("IQ Option connection pending after %ss", int(now - t_start))
             next_wait_log = now + CONNECT_WAIT_LOG_INTERVAL
 
+    socket.setdefaulttimeout(_orig)
     _heartbeat()
     if result['exception']:
         raise result['exception']
     return result['iq']
+
 
 # ============ CHECK PENDING ============
 def check_pending_results(iq, stats, risk_mgr):
@@ -5914,42 +5993,6 @@ def main():
         server_url=os.environ.get("LICENSE_SERVER_URL", DEFAULT_SERVER_URL),
         license_email=LICENSE_EMAIL,
     )
-
-    # ══════════════════════════════════════════════════════════════════
-    # [v9.13 LICENSE-WATCHDOG] — Workaround license heartbeat thread chết
-    # Bug: _heartbeat_loop() return sau lần denied đầu → không restart
-    # Fix: nếu check() fail liên tiếp, tạo LicenseClient mới (session + thread mới)
-    # ══════════════════════════════════════════════════════════════════
-    _license_fail_count = {"n": 0, "last_restart": 0.0}
-
-    def _v913_ensure_license_alive():
-        import time as _t
-        try:
-            ok = license_client.check()
-            if ok:
-                _license_fail_count["n"] = 0
-                return True
-            _license_fail_count["n"] += 1
-            if _license_fail_count["n"] >= 3:
-                now = _t.monotonic()
-                if now - _license_fail_count["last_restart"] > 60:
-                    log_msg(f"🔄 [LICENSE-WATCHDOG] {_license_fail_count['n']} fails → recreate client", "warning")
-                    try:
-                        license_client.close()
-                    except Exception:
-                        pass
-                    globals()["license_client"] = LicenseClient(
-                        server_url=os.environ.get("LICENSE_SERVER_URL", DEFAULT_SERVER_URL),
-                        license_email=LICENSE_EMAIL,
-                    )
-                    globals()["license_client"].check()
-                    _license_fail_count["n"] = 0
-                    _license_fail_count["last_restart"] = now
-                    return True
-        except Exception as _e:
-            log_msg(f"⚠️ [LICENSE-WATCHDOG] {_e}", "warning")
-        return False
-    # ══════════════════════════════════════════════════════════════════
     dashboard_broker_name = (
         get_broker_name()
         if _HAS_BROKER_FRAMEWORK and USE_BROKER_FRAMEWORK
@@ -6263,12 +6306,9 @@ def main():
             )
             break
         except Exception as _conn_err:
-            log_msg(f"⚠️ Lỗi kết nối ({_conn_err}) → tự động thử lại sau 3s...", "warning")
+            print(f'⏳ Chờ nhập thông tin kết nối mới trên Dashboard ({_conn_err})...')
             _rev = getattr(dashboard, 'connection_revision', 0)
-            for _ in range(6):
-                if getattr(dashboard, 'connection_revision', 0) != _rev:
-                    credentials = dashboard.get_credentials()
-                    break
+            while getattr(dashboard, 'connection_revision', 0) == _rev:
                 time.sleep(0.5)
     applied_conn_rev = initial_settings["connection_revision"]
     api_key = initial_settings["api_key"]
@@ -12417,11 +12457,12 @@ def main():
                 pass
             dashboard.update(bot_running=False, bot_status="Stopped")
             try:
-                if 'stats' in locals() and stats is not None:
-                    stats.display_dashboard(_get_last_balance() or 0.0)
+                if 'iq' in locals() and iq is not None and 'stats' in locals() and stats is not None:
+                    final_bal = _get_balance(iq, default=0.0, name="final_balance")
+                    stats.display_dashboard(final_bal)
             except Exception:
                 pass
-            os._exit(0)
+            sys.exit(0)
         except Exception as e:
             dashboard.update(bot_status="Error")
             log_msg(f"Error: {e}", "error")
