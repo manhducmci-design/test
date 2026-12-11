@@ -1919,92 +1919,6 @@ except Exception as _v99e:
 
 
 # HARD-EXIT-WATCHDOG — kill process nếu treo > 300s
-def _v99_hard_exit_watchdog():
-    threshold = 300.0
-    while True:
-        try:
-            time.sleep(5)
-            idle = time.monotonic() - _HANG_WATCHDOG_STATE["last_activity"]
-            if idle > threshold:
-                try:
-                    log_msg(f"⚡🔄 [AUTO-RECOVERY] Treo {idle:.0f}s → tự khởi động lại tiến trình...", "warning")
-                except Exception:
-                    pass
-                time.sleep(0.5)
-                os._exit(0)
-        except Exception:
-            pass
-
-try:
-    threading.Thread(target=_v99_hard_exit_watchdog, daemon=True, name="HardExitWatchdog").start()
-    log_msg("[v9.9] Hard-exit-watchdog armed (threshold=300s)", "trade")
-except Exception:
-    pass
-# ══════════════════════════════════════════════════════════════════════
-
-
-
-# ══════════════════════════════════════════════════════════════════════
-# [v9.10 EXIT-INTERCEPT] — Bắt sys.exit / os._exit để biết AI KILL BOT
-# Log cho thấy bot chết sau LICENSE heartbeat denied → cần biết call site
-# ══════════════════════════════════════════════════════════════════════
-import sys as _v910_sys
-import os as _v910_os
-import traceback as _v910_tb
-import atexit as _v910_atexit
-
-_v910_orig_sys_exit = _v910_sys.exit
-_v910_orig_os_exit = _v910_os._exit
-_v910_exit_called = {"flag": False}
-
-def _v910_sys_exit(code=0):
-    if _v910_exit_called["flag"]:
-        return _v910_orig_sys_exit(code)
-    _v910_exit_called["flag"] = True
-    try:
-        log_msg(f"⚠️ [EXIT-INTERCEPT] sys.exit({code}) called from:", "warning")
-        for _line in _v910_tb.format_stack()[-20:]:
-            log_msg(_line.rstrip(), "warning")
-    except Exception:
-        pass
-    return _v910_orig_sys_exit(code)
-
-def _v910_os_exit(code=0):
-    try:
-        log_msg(f"💀 [EXIT-INTERCEPT] os._exit({code}) called from:", "critical")
-        for _line in _v910_tb.format_stack()[-20:]:
-            log_msg(_line.rstrip(), "critical")
-        try:
-            logging.shutdown()
-        except Exception:
-            pass
-        time.sleep(1.0)
-    except Exception:
-        pass
-    return _v910_orig_os_exit(code)
-
-_v910_sys.exit = _v910_sys_exit
-_v910_os._exit = _v910_os_exit
-
-@_v910_atexit.register
-def _v910_on_exit():
-    try:
-        log_msg("⚠️ [ATEXIT] Process exiting — stack:", "warning")
-        for _line in _v910_tb.format_stack()[-20:]:
-            log_msg(_line.rstrip(), "warning")
-        try:
-            logging.shutdown()
-        except Exception:
-            pass
-    except Exception:
-        pass
-
-try:
-    log_msg("[v9.10] Exit interceptor + atexit logger armed", "trade")
-except Exception:
-    pass
-# ══════════════════════════════════════════════════════════════════════
-
 N8N_SIGNAL_WEBHOOK_URL = "http://127.0.0.1:5678/webhook/europilot-signal"
 
 def _send_n8n_signal_async(payload: dict) -> None:
@@ -3840,11 +3754,8 @@ def _evaluate_f2_volume(df, session, setup_stars, zone_stars,
 
 # ============ 9. BROKER CONNECTION & PENDING TRADE RESOLUTION ============
 def connect_iq_with_heartbeat(broker=None, **kwargs):
-    _orig = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(SOCKET_DEFAULT_TIMEOUT)
     _heartbeat()
-
-    result = {'done': False, 'iq': None, 'exception': None}
+    result = {'iq': None, 'exception': None}
     t_start = time.time()
     next_wait_log = t_start + CONNECT_WAIT_LOG_INTERVAL
 
@@ -3863,28 +3774,21 @@ def connect_iq_with_heartbeat(broker=None, **kwargs):
                 result['iq'] = connect_iq(**kwargs)
         except Exception as e:
             result['exception'] = e
-        finally:
-            result['done'] = True
 
-    t = threading.Thread(target=_run, daemon=True, name="ConnectWorker")
+    t = threading.Thread(target=_run, daemon=True)
     t.start()
-    while not result['done']:
+    while t.is_alive():
+        _heartbeat()
         t.join(timeout=1)
         now = time.time()
-        if now - t_start >= 20:
-            logging.error("IQ Option connection hung > 20s — aborting attempt")
-            raise TimeoutError("connect_iq_with_heartbeat timed out after 20s")
-        _heartbeat()
         if now >= next_wait_log:
             logging.warning("IQ Option connection pending after %ss", int(now - t_start))
             next_wait_log = now + CONNECT_WAIT_LOG_INTERVAL
 
-    socket.setdefaulttimeout(_orig)
     _heartbeat()
     if result['exception']:
         raise result['exception']
     return result['iq']
-
 
 # ============ CHECK PENDING ============
 def check_pending_results(iq, stats, risk_mgr):
